@@ -1,13 +1,21 @@
-import type { EvidenceReader } from "../application/investigation/InvestigationRecordPort.js";
+import { isAborted } from "../domain/analysisErrorCore.js";
 import { z } from "zod";
 
 import { uniqueSorted } from "../domain/canonicalOrdering.js";
-import type { AnalysisOperationPort } from "../application/AnalysisProvider.js";
+import type { Evidence } from "../domain/evidence.js";
+import { cachedImmutableJsonIndex } from "../domain/immutableJson.js";
+import type { JsonValue } from "../domain/jsonValue.js";
+import type { AnalysisOperationPort } from "../ports/AnalysisProvider.js";
+import {
+  matchesProcessCaptureWorkflow,
+  parseProcessCaptureEvidence,
+} from "../application/process/ProcessEvidence.js";
 import type { BinarySessionPort } from "../application/binary/BinarySessionPort.js";
 import type { PromptCompletionKind } from "../contracts/promptContracts.js";
-import { artifactInventoryResultSchema } from "../domain/artifactGraph.js";
-import { artifactInspectionResultSchema } from "../domain/artifactInspection.js";
-import { parseProcessCapture } from "../domain/process/processCaptureParsing.js";
+import { listProceduresFact } from "../domain/native/nativeOperationFacts.js";
+import { currentMcpRequestSignal } from "./ErrorEvidenceTransport.js";
+import { parseArtifactInventoryEvidence } from "../domain/artifactInventoryEvidence.js";
+import { EvidenceIntegrityError } from "../domain/evidenceErrors.js";
 
 const documentListSchema = z.array(z.string().min(1));
 const providerStatusSchema = z.object({
@@ -20,7 +28,6 @@ interface CompletionContext {
   readonly arguments?: Readonly<Record<string, string>>;
 }
 
-/** Read-only session projection used by MCP prompt argument completers. */
 export interface PromptCompletionSource {
   complete(
     kind: PromptCompletionKind,
@@ -29,53 +36,64 @@ export interface PromptCompletionSource {
   ): Promise<readonly string[]>;
 }
 
-/** Build live completion over the active provider and session ledger. */
 export const createPromptCompletionSource = (
   analysis: AnalysisOperationPort,
   session?: BinarySessionPort,
 ): PromptCompletionSource => ({
   async complete(kind, value, context) {
+    const prefix = normalize(value);
+    if (kind === "evidence" || kind === "capture")
+      return evidenceIdCandidates(kind, session, prefix);
+    if (kind === "unknown")
+      return session?.listUnresolvedUnknownIds(prefix) ?? [];
+    if (kind === "manifest" || kind === "occurrence")
+      return inventoryCandidates(kind, session, prefix);
     const candidates = await completionCandidates(
       kind,
       analysis,
       session,
       context,
     );
-    const prefix = normalize(value);
-    const nonEmpty = candidates.filter((candidate) => candidate.length > 0);
-    return uniqueSorted(nonEmpty).filter((candidate) =>
-      normalize(candidate).startsWith(prefix),
+    const matches = candidates.filter(
+      (candidate) =>
+        candidate.length > 0 &&
+        (prefix === "" || normalize(candidate).startsWith(prefix)),
     );
+    return uniqueSorted(matches);
   },
 });
 
 const completionCandidates = async (
-  kind: PromptCompletionKind,
+  kind: "document" | "procedure" | "provider",
   analysis: AnalysisOperationPort,
   session: BinarySessionPort | undefined,
   context: CompletionContext | undefined,
 ): Promise<readonly string[]> => {
   switch (kind) {
     case "document":
-      return documentCandidates(analysis);
+      return documentCandidates(analysis, session);
     case "procedure":
-      return procedureCandidates(analysis, context?.arguments?.document);
+      return procedureCandidates(
+        analysis,
+        session,
+        context?.arguments?.document,
+      );
     case "provider":
       return providerCandidates(session);
-    case "evidence":
-    case "capture":
-    case "manifest":
-    case "occurrence":
-      return evidenceCandidates(kind, session);
-    case "unknown":
-      return unknownCandidates(session);
   }
 };
 
 const documentCandidates = async (
   analysis: AnalysisOperationPort,
+  session: BinarySessionPort | undefined,
 ): Promise<readonly string[]> => {
-  const result = await analysis.execute("list_documents", {});
+  const result = await completionInventoryLookup(
+    analysis,
+    session,
+    "list_documents",
+    {},
+  );
+  if (result === undefined) return [];
   if (!result.ok) return [];
   const parsed = documentListSchema.safeParse(result.value.result);
   return parsed.success ? parsed.data : [];
@@ -83,39 +101,66 @@ const documentCandidates = async (
 
 const procedureCandidates = async (
   analysis: AnalysisOperationPort,
+  session: BinarySessionPort | undefined,
   document: string | undefined,
 ): Promise<readonly string[]> => {
-  const byAddress = new Map<string, string>();
+  const addresses = new Set<string>();
+  const addressByName = new Map<string, string | null>();
   const input =
     document === undefined || document.length === 0 ? {} : { document };
-  const result = await analysis.execute("list_procedures", input);
+  const result = await completionInventoryLookup(
+    analysis,
+    session,
+    "list_procedures",
+    input,
+  );
+  if (result === undefined) return [];
   if (result.ok) {
-    const parsed = z
-      .array(z.object({ address: z.string(), value: z.string() }))
-      .safeParse(result.value.result);
+    const parsed = listProceduresFact.schema.safeParse(result.value.result);
     if (parsed.success)
-      for (const item of parsed.data)
-        if (!byAddress.has(item.address))
-          byAddress.set(item.address, item.value);
+      for (const { address, value: name } of parsed.data) {
+        addresses.add(address);
+        if (name.length === 0) continue;
+        const previous = addressByName.get(name);
+        addressByName.set(
+          name,
+          previous === undefined || previous === address ? address : null,
+        );
+      }
   }
 
-  const addressesByName = new Map<string, Set<string>>();
-  for (const [address, name] of byAddress) {
-    const addresses = addressesByName.get(name) ?? new Set<string>();
-    addresses.add(address);
-    addressesByName.set(name, addresses);
-  }
-  const candidates = [...byAddress.keys()];
-  for (const [name, addresses] of addressesByName)
-    if (addresses.size === 1 && name.length > 0) candidates.push(name);
+  const candidates = [...addresses];
+  for (const [name, address] of addressByName)
+    if (address !== null) candidates.push(name);
   return candidates;
 };
 
-const providerCandidates = (
+const completionInventoryLookup = async (
+  analysis: AnalysisOperationPort,
   session: BinarySessionPort | undefined,
-): readonly string[] => {
+  operation: "list_documents" | "list_procedures",
+  parameters: Readonly<Record<string, JsonValue>>,
+) => {
+  const signal = currentMcpRequestSignal();
+  const options = signal === undefined ? {} : { signal };
+  const result =
+    session === undefined
+      ? await analysis.execute(operation, parameters, options)
+      : await session.executeIfProviderReady(operation, parameters, options);
+  return isAborted(signal) ? undefined : result;
+};
+
+const providerCandidates = async (
+  session: BinarySessionPort | undefined,
+): Promise<readonly string[]> => {
   if (session === undefined) return [];
-  const parsed = providerStatusSchema.safeParse(session.status());
+  const signal = currentMcpRequestSignal();
+  const parsed = providerStatusSchema.safeParse(
+    await session.status({
+      detail: "summary",
+      ...(signal === undefined ? {} : { signal }),
+    }),
+  );
   if (!parsed.success) return [];
   const candidates = parsed.data.analysis_provider_candidates.map(
     ({ provider }) => provider.id,
@@ -123,68 +168,74 @@ const providerCandidates = (
   return ["auto", ...candidates];
 };
 
-const evidenceCandidates = (
-  kind: "evidence" | "capture" | "manifest" | "occurrence",
+const retainedCompletion = <Value>(read: (record: Evidence) => Value) => {
+  const cached = cachedImmutableJsonIndex(read);
+  return (record: Evidence) => cached(record) ?? read(record);
+};
+
+const isValidCapture = retainedCompletion(
+  (record) => parseProcessCaptureEvidence(record).ok,
+);
+
+const evidenceIdCandidates = (
+  kind: "evidence" | "capture",
   session: BinarySessionPort | undefined,
+  prefix: string,
 ): readonly string[] => {
   if (session === undefined) return [];
-  const candidates: string[] = [];
-  for (const evidence of session.exportEvidenceBundle().records)
-    candidates.push(...evidenceValues(kind, evidence));
-  return candidates;
-};
-
-type LedgerEvidence = ReturnType<
-  EvidenceReader["exportEvidenceBundle"]
->["records"][number];
-
-const evidenceValues = (
-  kind: "evidence" | "capture" | "manifest" | "occurrence",
-  evidence: LedgerEvidence,
-): readonly string[] => {
-  if (kind === "evidence") return [evidence.evidence_id];
-  if (kind === "capture")
-    return isProcessCaptureEvidence(evidence) ? [evidence.evidence_id] : [];
-  const inventoryResult =
-    evidence.operation === "inventory_artifact"
-      ? evidence.normalized_result
-      : evidence.operation === "inspect_artifact"
-        ? (() => {
-            const inspection = artifactInspectionResultSchema.safeParse(
-              evidence.normalized_result,
-            );
-            return inspection.success
-              ? inspection.data.substeps[0]?.evidence.normalized_result
-              : undefined;
-          })()
-        : undefined;
-  if (inventoryResult === undefined) return [];
-  const inventory = artifactInventoryResultSchema.safeParse(inventoryResult);
-  if (!inventory.success) return [];
-  if (kind === "manifest") return [inventory.data.manifest.manifest_id];
-  return inventory.data.occurrences.map(({ occurrence_id: id }) => id);
-};
-
-const isProcessCaptureEvidence = (evidence: LedgerEvidence): boolean => {
-  if (evidence.operation !== "capture_process_scenario") return false;
-  try {
-    parseProcessCapture(evidence.normalized_result);
-    return true;
-  } catch (cause: unknown) {
-    if (cause instanceof TypeError || cause instanceof z.ZodError) return false;
-    throw cause;
+  const exact = session.evidenceForAnalysis(prefix);
+  const records = exact === undefined ? session.recordsForAnalysis() : [exact];
+  const matches: string[] = [];
+  for (const record of records) {
+    if (kind === "capture" && !matchesProcessCaptureWorkflow(record)) continue;
+    if (
+      record.evidence_id.startsWith(prefix) &&
+      (kind === "evidence" || isValidCapture(record))
+    )
+      matches.push(record.evidence_id);
   }
+  return matches.sort();
 };
 
-const unknownCandidates = (
+const inventoryCandidates = (
+  kind: "manifest" | "occurrence",
   session: BinarySessionPort | undefined,
-): readonly string[] =>
-  session === undefined
-    ? []
-    : session
-        .listUnknowns()
-        .filter(({ status }) => status !== "resolved")
-        .map(({ unknown_id: id }) => id);
+  prefix: string,
+): readonly string[] => {
+  if (session === undefined) return [];
+  const matches = new Set<string>();
+  const readIds = inventoryIds[kind];
+  for (const evidence of session.recordsForAnalysis()) {
+    if (
+      evidence.operation !== "inventory_artifact" &&
+      evidence.operation !== "inspect_artifact"
+    )
+      continue;
+    for (const id of readIds(evidence))
+      if (id.startsWith(prefix)) matches.add(id);
+  }
+  return [...matches].sort();
+};
+
+const inventoryIdReader = (kind: "manifest" | "occurrence") => {
+  const read = (evidence: Evidence): readonly string[] => {
+    try {
+      const { inventory } = parseArtifactInventoryEvidence(evidence);
+      return kind === "manifest"
+        ? [inventory.manifest.manifest_id]
+        : inventory.occurrences.map(({ occurrence_id: id }) => id);
+    } catch (cause: unknown) {
+      if (cause instanceof EvidenceIntegrityError) return [];
+      throw cause;
+    }
+  };
+  return retainedCompletion(read);
+};
+
+const inventoryIds = {
+  manifest: inventoryIdReader("manifest"),
+  occurrence: inventoryIdReader("occurrence"),
+};
 
 const normalize = (value: string): string =>
   value.normalize("NFKC").toLowerCase();

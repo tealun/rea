@@ -1,30 +1,34 @@
+import type { EvidenceInspectionRecords } from "../../domain/evidenceRecordSummary.js";
 import type { BinaryTarget } from "../../domain/binaryTargetTypes.js";
-import { createEvidence, type Evidence } from "../../domain/evidence.js";
+import type { Evidence } from "../../domain/evidence.js";
 import type { EvidenceBundle } from "../../domain/evidenceBundle.js";
-import type { EvidenceIntegrityError } from "../../domain/evidenceErrors.js";
 import type { AnalysisError } from "../../domain/analysisErrorBase.js";
-import type { UnknownRegistryError } from "../../domain/unknownRegistryError.js";
 import type {
   RecordUnknownInput,
   ResidualUnknown,
-  UnknownStatus,
   UpdateUnknownInput,
 } from "../../domain/residualUnknown.js";
 import type { Result } from "../../domain/result.js";
-import { EvidenceLedger, type EvidenceImportDelta } from "./EvidenceLedger.js";
 import {
-  UNKNOWN_REGISTRY_PROVIDER,
-  unknownEvidenceLinks,
-  unknownMutationEvidence,
-} from "./UnknownEvidence.js";
+  EvidenceLedger,
+  type EvidenceImportDelta,
+  type EvidenceRecordDelta,
+} from "./EvidenceLedger.js";
+import { unknownMutationEvidence } from "./UnknownEvidence.js";
 import type {
   EvidenceReader,
   EvidenceWriter,
   EvidenceUnknownWriter,
   UnknownRegistryPort,
+  UnknownPage,
+  UnknownQuery,
+  InvestigationStatistics,
 } from "./InvestigationRecordPort.js";
+import {
+  admitInvestigationAuthentication,
+  type InvestigationRetentionPolicy,
+} from "./InvestigationRetention.js";
 
-/** One investigation's validated record owner, independent of binary execution. */
 export class InvestigationRecords
   implements
     EvidenceReader,
@@ -32,121 +36,152 @@ export class InvestigationRecords
     EvidenceUnknownWriter,
     UnknownRegistryPort
 {
-  readonly #evidence = new EvidenceLedger();
+  readonly #evidence: EvidenceLedger;
 
-  /** Record immutable Evidence idempotently; reject conflicting content. */
+  constructor(
+    private readonly retentionPolicy: InvestigationRetentionPolicy = {},
+  ) {
+    this.#evidence = new EvidenceLedger(retentionPolicy);
+  }
+
+  statistics(): InvestigationStatistics {
+    return this.#evidence.statistics();
+  }
+
+  admitRecoveryObservation(
+    input: unknown,
+    operation: string,
+    additional: {
+      readonly valueBytes: number;
+      readonly serializedUtf16Bytes: number;
+    },
+  ): Result<void, AnalysisError> {
+    return admitInvestigationAuthentication(
+      input,
+      operation,
+      this.retentionPolicy,
+      additional,
+    );
+  }
+
   recordEvidence(
     evidence: Evidence,
-  ): Result<"added" | "duplicate", EvidenceIntegrityError> {
+  ): Result<"added" | "duplicate", AnalysisError> {
     return this.#evidence.record(evidence);
   }
 
-  /** Check one semantic Evidence ID without exposing stored values. */
+  recordEvidenceWithMetadata(
+    evidence: Evidence,
+  ): Result<EvidenceRecordDelta, AnalysisError> {
+    return this.#evidence.recordWithMetadata(evidence);
+  }
+
   hasEvidence(evidenceId: string): boolean {
     return this.#evidence.has(evidenceId);
   }
 
-  /** Return a detached Evidence value for one semantic ID. */
   evidenceById(evidenceId: string): Evidence | undefined {
     return this.#evidence.get(evidenceId);
   }
 
-  /** Borrow an immutable authenticated record for a read-only application workflow. */
   evidenceForAnalysis(evidenceId: string): Evidence | undefined {
     return this.#evidence.forAnalysis(evidenceId);
   }
 
-  /** Export a detached deterministic bundle of Evidence and Unknown revisions. */
+  recordsForAnalysis(): readonly Evidence[] {
+    return this.#evidence.recordsForAnalysis();
+  }
+
   exportEvidenceBundle(): EvidenceBundle {
     return this.#evidence.export();
   }
 
-  /** Borrow a sealed bundle snapshot for complete JSON serialization. */
-  evidenceBundleForSerialization(): EvidenceBundle {
-    return this.#evidence.forSerialization();
+  evidenceInspectionRecords(operation?: string): EvidenceInspectionRecords {
+    return this.#evidence.evidenceInspectionRecords(operation);
   }
 
-  /** Atomically merge a bundle and report changes for the owner's post-commit observers. */
+  immutableEvidenceBundle(): EvidenceBundle {
+    return this.#evidence.immutableBundle();
+  }
+
   mergeEvidenceBundle(
     bundle: unknown,
-  ): Result<EvidenceImportDelta, EvidenceIntegrityError> {
+  ): Result<EvidenceImportDelta, AnalysisError> {
     return this.#evidence.import(bundle);
   }
 
-  /** Clear records when the owning runtime applies its existing lifecycle policy. */
   clear(): void {
     this.#evidence.clear();
   }
 
-  /** Record an Unknown with an explicitly supplied Evidence subject, if any. */
   recordUnknown(
     input: RecordUnknownInput,
     target?: BinaryTarget,
   ): Result<ResidualUnknown, AnalysisError> {
-    const recorded = this.#evidence.recordUnknown(
+    const admitted = admitInvestigationAuthentication(
       input,
-      unknownMutationEvidence(target, input),
+      "record_unknown",
+      this.retentionPolicy,
     );
-    return recorded;
+    if (!admitted.ok) return admitted;
+    return this.#evidence.recordUnknown(
+      input,
+      unknownMutationEvidence(target, { operation: "record_unknown", input }),
+    );
   }
 
-  /** Commit derived Evidence and its Unknown atomically without an implicit subject. */
   recordEvidenceWithUnknown(
     evidence: Evidence,
     input: RecordUnknownInput,
   ): Result<ResidualUnknown | null, AnalysisError> {
-    const recorded = this.#evidence.recordWithUnknown(
+    const admitted = admitInvestigationAuthentication(
+      input,
+      "record_unknown",
+      this.retentionPolicy,
+    );
+    if (!admitted.ok) return admitted;
+    return this.#evidence.recordWithUnknown(
       evidence,
       input,
-      unknownMutationEvidence(undefined, input),
+      unknownMutationEvidence(undefined, {
+        operation: "record_unknown",
+        input,
+      }),
     );
-    return recorded;
   }
 
-  /** Update an optimistic revision with an explicitly supplied Evidence subject. */
   updateUnknown(
     input: UpdateUnknownInput,
     target?: BinaryTarget,
   ): Result<ResidualUnknown, AnalysisError> {
-    const evidence = createEvidence(target, UNKNOWN_REGISTRY_PROVIDER, {
-      predicateType: "rea.residual-unknown-mutation",
+    const admitted = admitInvestigationAuthentication(
+      input,
+      "update_unknown",
+      this.retentionPolicy,
+    );
+    if (!admitted.ok) return admitted;
+    const evidence = unknownMutationEvidence(target, {
       operation: "update_unknown",
-      parameters: {
-        unknown_id: input.unknown_id,
-        expected_revision: input.expected_revision,
-      },
-      result: { action: "update", status: input.status },
-      confidence: "derived",
-      authority: "analyst-inference",
-      evidenceLinks: unknownEvidenceLinks(input),
-      limitations: [
-        "Registry mutation evidence records analyst intent, not proof of the answer.",
-      ],
+      input,
     });
-    const updated = this.#evidence.updateUnknown(input, evidence);
-    return updated;
+    return this.#evidence.updateUnknown(input, evidence);
   }
 
-  /** Return detached current Unknown revisions matching the selected filters. */
   listUnknowns(
-    filters: {
-      readonly status?: UnknownStatus;
-      readonly severity?: ResidualUnknown["severity"];
-      readonly domain?: string;
-    } = {},
+    filters: Parameters<UnknownRegistryPort["listUnknowns"]>[0] = {},
   ): ResidualUnknown[] {
     return this.#evidence.listUnknowns(filters);
   }
 
-  /** Verify registry consistency without asserting the answer is true. */
-  verifyUnknownResolution(unknownId: string): Result<
-    {
-      readonly valid: boolean;
-      readonly truthVerified: boolean;
-      readonly unknown: ResidualUnknown;
-    },
-    UnknownRegistryError
-  > {
+  listUnknownsPage(query: UnknownQuery = {}): UnknownPage {
+    return this.#evidence.listUnknownsPage(query);
+  }
+
+  listUnresolvedUnknownIds(prefix: string): string[] {
+    return this.#evidence.listUnresolvedUnknownIds(prefix);
+  }
+
+  verifyUnknownResolution(unknownId: string) {
     return this.#evidence.verifyUnknownResolution(unknownId);
   }
 }

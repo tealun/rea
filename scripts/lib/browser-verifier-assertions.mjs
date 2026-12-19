@@ -1,4 +1,4 @@
-export function sourceMapSummary(sourceMaps) {
+function sourceMapSummary(sourceMaps) {
   return {
     status: sourceMaps.status,
     requested: sourceMaps.requested,
@@ -17,7 +17,6 @@ export function sourceMapSummary(sourceMaps) {
   };
 }
 
-/** Assert passive real-browser inventory, event, privacy, and metadata claims. */
 export function assertObservation(result, origin) {
   assertObservationInventory(result, origin);
   assertObservationEvents(result);
@@ -65,7 +64,11 @@ function assertObservationEvents(result) {
     throw new Error(
       "Real Chrome attach-window console observation was missing",
     );
-  if (result.network.websocket_events.length < 1)
+  if (
+    !result.network.websocket_connections.some(
+      (connection) => connection.events.length > 0,
+    )
+  )
     throw new Error("Real Chrome WebSocket metadata was missing");
 }
 
@@ -77,8 +80,8 @@ function assertObservationPrivacy(result) {
     result.network.requests.some(
       (request) => request.body_shapes.status !== "not_approved",
     ) ||
-    result.network.websocket_events.some(
-      (event) => event.payload_shape !== null,
+    result.network.websocket_connections.some((connection) =>
+      connection.events.some((event) => event.payload_shape !== null),
     )
   )
     throw new Error(
@@ -122,7 +125,6 @@ function assertObservationMetadata(result, origin) {
     throw new Error("Real Chrome safe response metadata was missing");
 }
 
-/** Assert the fixture's empty form destinations retain the current document URL. */
 export function assertFormDestinations(
   result,
   documentUrl = result.target.url,
@@ -139,7 +141,6 @@ export function assertFormDestinations(
     );
 }
 
-/** Assert real-browser static bundle and source-map findings. */
 export function assertBundleAnalysis(result) {
   if (
     result.capture.scripts_analyzed < 1 ||
@@ -203,7 +204,6 @@ export function assertBundleAnalysis(result) {
     );
 }
 
-/** Assert explicitly selected console text and JSON/WebSocket shape capture. */
 export function assertSensitiveShapes(result) {
   const request = result.network.requests.find(
     (item) =>
@@ -246,15 +246,17 @@ export function assertSensitiveShapes(result) {
   )
     throw new Error("Real Chrome selected console text was not preserved");
   if (
-    !result.network.websocket_events.some(
-      (event) =>
-        event.payload_shape?.format === "json" &&
-        event.payload_shape.json_shape?.properties.some(
-          ({ path }) =>
-            path.length === 1 &&
-            path[0].kind === "property" &&
-            path[0].name === "token",
-        ),
+    !result.network.websocket_connections.some((connection) =>
+      connection.events.some(
+        (event) =>
+          event.payload_shape?.format === "json" &&
+          event.payload_shape.json_shape?.properties.some(
+            ({ path }) =>
+              path.length === 1 &&
+              path[0].kind === "property" &&
+              path[0].name === "token",
+          ),
+      ),
     )
   )
     throw new Error("Real Chrome WebSocket JSON shape was missing");

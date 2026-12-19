@@ -1,5 +1,11 @@
 import { createHash } from "node:crypto";
+import {
+  canonicalScalarText,
+  CanonicalDigestError,
+} from "./canonicalDigest.js";
 import type { JsonValue } from "./jsonValue.js";
+import { jsonStringChunkEnd } from "./jsonStringByteLength.js";
+import { JsonKeyEncoder } from "./jsonSerialization.js";
 
 type DigestFrame =
   | { readonly kind: "separator" }
@@ -19,22 +25,26 @@ type DigestFrame =
       written: number;
     };
 
-/** Hash owned, validated JSON in bounded steps without a document-sized string. */
 export function* canonicalJsonDigestSteps(
   value: JsonValue,
+  counted?: { bytes: number },
 ): Generator<void, string> {
   const hash = createHash("sha256");
   const ancestors = new Set<object>();
   const stack: DigestFrame[] = [{ kind: "value", value }];
+  const encodedKeys = new JsonKeyEncoder();
   let buffered = "";
   let flushed = false;
+  const flush = (): void => {
+    if (counted !== undefined)
+      counted.bytes += Buffer.byteLength(buffered, "utf8");
+    hash.update(buffered);
+    buffered = "";
+    flushed = true;
+  };
   const emit = (part: string): void => {
     buffered += part;
-    if (buffered.length >= 8192) {
-      hash.update(buffered);
-      buffered = "";
-      flushed = true;
-    }
+    if (buffered.length >= 8192) flush();
   };
   try {
     while (stack.length > 0) {
@@ -53,38 +63,28 @@ export function* canonicalJsonDigestSteps(
           emit('"');
           continue;
         }
-        let end = Math.min(frame.index + 8192, frame.value.length);
-        const last = frame.value.charCodeAt(end - 1);
-        const next = frame.value.charCodeAt(end);
-        if (
-          end < frame.value.length &&
-          last >= 0xd800 &&
-          last <= 0xdbff &&
-          next >= 0xdc00 &&
-          next <= 0xdfff
-        )
-          end -= 1;
+        const end = jsonStringChunkEnd(frame.value, frame.index);
         emit(JSON.stringify(frame.value.slice(frame.index, end)).slice(1, -1));
         frame.index = end;
         stack.push(frame);
         continue;
       }
+      let item: JsonValue;
       if (frame.kind === "array") {
         if (frame.index === frame.length) {
           emit("]");
           ancestors.delete(frame.value);
           continue;
         }
-        const item = frame.value[frame.index];
-        if (item === undefined)
+        const element = frame.value[frame.index];
+        if (element === undefined)
           throw new TypeError(
             "Canonical JSON digest requires dense JSON arrays",
           );
         if (frame.index++ > 0) emit(",");
-        stack.push(frame, { kind: "value", value: item });
-        continue;
-      }
-      if (frame.kind === "object") {
+        stack.push(frame);
+        item = element;
+      } else if (frame.kind === "object") {
         if (frame.index === frame.keys.length) {
           emit("}");
           ancestors.delete(frame.value);
@@ -93,38 +93,41 @@ export function* canonicalJsonDigestSteps(
         const key = frame.keys[frame.index++];
         if (key === undefined)
           throw new TypeError("Canonical JSON object changed during hashing");
-        const item = frame.value[key];
-        if (item === undefined) continue;
+        const property = frame.value[key];
+        if (property === undefined) {
+          stack.push(frame);
+          continue;
+        }
         if (frame.written++ > 0) emit(",");
-        if (key.length > 8192) {
+        const encodedKey = encodedKeys.encode(key);
+        if (encodedKey === undefined) {
           emit('"');
           stack.push(
             frame,
-            { kind: "value", value: item },
+            { kind: "value", value: property },
             { kind: "separator" },
             { kind: "string", value: key, index: 0 },
           );
           continue;
         }
-        emit(JSON.stringify(key));
+        emit(encodedKey);
         emit(":");
-        stack.push(frame, { kind: "value", value: item });
-        continue;
+        stack.push(frame);
+        item = property;
+      } else {
+        item = frame.value;
       }
-      const item = frame.value;
+      if (flushed) {
+        flushed = false;
+        yield;
+      }
       if (typeof item === "string" && item.length > 8192) {
         emit('"');
         stack.push({ kind: "string", value: item, index: 0 });
       } else if (item === null || typeof item !== "object") {
-        if (typeof item === "number" && !Number.isFinite(item))
-          throw new Error(
-            Number.isNaN(item)
-              ? "NaN is not allowed"
-              : "Infinity is not allowed",
-          );
-        emit(JSON.stringify(item));
+        emit(canonicalScalarText(item));
       } else {
-        if (ancestors.has(item)) throw new Error("Circular reference detected");
+        if (ancestors.has(item)) throw new CanonicalDigestError("circular");
         ancestors.add(item);
         if (Array.isArray(item)) {
           emit("[");
@@ -136,21 +139,29 @@ export function* canonicalJsonDigestSteps(
           });
         } else {
           emit("{");
+          const keys = Object.keys(item);
+          let ordered: readonly string[] = keys;
+          for (let index = 1; index < keys.length; index++) {
+            if (keys[index - 1]! <= keys[index]!) continue;
+            ordered = encodedKeys.order(keys);
+            break;
+          }
           stack.push({
             kind: "object",
             value: item,
-            keys: Object.keys(item).sort(),
+            keys: ordered,
             index: 0,
             written: 0,
           });
         }
       }
     }
-    if (buffered !== "") hash.update(buffered);
+    if (buffered !== "") flush();
     return hash.digest("hex");
   } finally {
     stack.length = 0;
     ancestors.clear();
+    encodedKeys.clear();
     buffered = "";
   }
 }

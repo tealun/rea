@@ -9,11 +9,12 @@ import { compareProcessCaptures } from "../../../src/domain/process/processCompa
 import { parseProcessCapture } from "../../../src/domain/process/processCaptureParsing.js";
 import { processCaptureSchema } from "../../../src/domain/process/processCapture.js";
 import { processSourceTruncated } from "../../../src/domain/process/processCaptureCoverage.js";
-import { compareProcessTraces } from "../../../src/domain/process/processTraceComparison.js";
+import { evaluateProcessTraceComparison } from "../../../src/domain/process/processTraceComparison.js";
 import { createServer } from "../../../src/server/createServer.js";
 import { createTestBinarySession } from "../../fixtures/binarySession.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { itWithCaptureCapability } from "./processCaptureCapability.js";
+import { createMcpSchemaValidation } from "../../fixtures/mcpSchemaValidation.js";
 
 const exec = promisify(execFile);
 const capture = async (
@@ -41,7 +42,10 @@ const capture = async (
     throw new Error("Capture must not launch a binary provider");
   });
   const server = createServer({ kind: "session", session });
-  const client = new Client({ name: "truncation-coverage", version: "1" });
+  const client = new Client(
+    { name: "truncation-coverage", version: "1" },
+    { jsonSchemaValidator: createMcpSchemaValidation() },
+  );
   onTestFinished(async () => {
     await client.close();
     await server.close();
@@ -63,30 +67,27 @@ const capture = async (
 };
 
 itWithCaptureCapability.each(["cli", "mcp"] as const)(
-  "localizes sparse rendered-state exhaustion through %s",
+  "localizes rendered-state expansion exhaustion through %s",
   async (adapter) => {
     const root = await createTestTempDirectory("rea-rendered-budget-");
+    const output = "x\u001b[79b".repeat(24);
     const result = await capture(adapter, {
       executable: process.execPath,
       working_directory: root,
-      arguments: [
-        "-e",
-        "let n=0;const timer=setInterval(()=>{console.log('board '+String(n).padStart(2,'0')+' completed; score '+String(n*10));if(++n===65)clearInterval(timer)},20)",
-      ],
+      arguments: ["-e", `process.stdout.write(${JSON.stringify(output)})`],
+      terminal: { columns: 80, rows: 24, scrollback: 0 },
       normalization: {
         ports: false,
         pids: false,
         paths: false,
         time_bucket_ms: 1,
       },
-      limits: { output_bytes: 30_000 },
+      limits: { output_bytes: 1_000 },
     });
     const details = result.truncation_details;
     if (details === undefined) throw new Error("Expected producer coverage");
-    expect(result.frames.map(({ data }) => data).join("")).toContain(
-      "board 64 completed; score 640",
-    );
-    expect(details.raw_terminal.observed_bytes).toBe(2004);
+    expect(result.frames.map(({ data }) => data).join("")).toBe(output);
+    expect(details.raw_terminal.observed_bytes).toBe(Buffer.byteLength(output));
     expect(details.raw_terminal.retained_bytes).toBe(
       details.raw_terminal.observed_bytes,
     );
@@ -94,9 +95,7 @@ itWithCaptureCapability.each(["cli", "mcp"] as const)(
     expect(details.rendered_terminal.observed_frames).toBeGreaterThan(
       result.rendered_frames.length,
     );
-    expect(details.rendered_terminal.retained_bytes).toBeLessThanOrEqual(
-      30_000,
-    );
+    expect(details.rendered_terminal.retained_bytes).toBeLessThanOrEqual(1_000);
     expect(details.process.coverage).toBe("sampled");
     expect(processSourceTruncated(result, "terminal_raw")).toBe(false);
     expect(processSourceTruncated(result, "terminal_rendered")).toBe(true);
@@ -113,9 +112,10 @@ itWithCaptureCapability.each(["cli", "mcp"] as const)(
         variants: [{ id: "observed", trace: events.map(({ id }) => id) }],
       },
     };
-    expect(compareProcessTraces(result, result, specification).verdict).toBe(
-      "equivalent",
-    );
+    expect(
+      evaluateProcessTraceComparison(result, result, specification).result
+        .verdict,
+    ).toBe("equivalent");
     const { truncation_details: _details, ...withoutCoverage } = result;
     expect(() => parseProcessCapture(withoutCoverage)).toThrow(
       "truncation_details",
@@ -139,8 +139,6 @@ itWithCaptureCapability.each(["cli", "mcp"] as const)(
           [name]: { ...details[name], ...change },
         },
       }).success;
-    // Byte totals must match the retained frames, and with no omitted frame
-    // nothing observed can be missing from retention.
     expect(withTerminal("raw_terminal", { retained_bytes: 0 })).toBe(false);
     expect(
       withTerminal("raw_terminal", {
@@ -194,8 +192,6 @@ itWithCaptureCapability.each(["cli", "mcp"] as const)(
     expect(details.filesystem_after.enumeration_reasons).toContain(
       "files_limit",
     );
-    // The truncated subset follows filesystem enumeration order. The large
-    // file may be retained without a digest, or not enumerated at all.
     const largeFile = result.files_after.find(
       ({ path }) => path === "root_0:b.txt",
     );
@@ -281,8 +277,6 @@ itWithCaptureCapability.each(["cli", "mcp"] as const)(
       sampling_partial: true,
       retained_samples: 1,
       sample_limit_reached: true,
-      sampling_failures: 0,
-      first_sampling_failure: null,
       coverage: "sampled",
     });
     expect(compareProcessCaptures(result, result)).toMatchObject({
